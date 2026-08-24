@@ -1,0 +1,4 @@
+# Release binaries are attached to GitHub Releases by the private build.
+*.jar
+SHA256SUMS.txt
+RELEASE_NOTES.md
