@@ -30,7 +30,7 @@ jobs:
           )
           mapfile -t roots < <(
             printf '%s\n' "${changed_paths[@]}" |
-              sed -nE 's#^(releases/v2\.0\.0-[0-9A-Za-z.-]+)/.*#\1#p' |
+              sed -nE 's#^(releases/v2\.0\.0(-[0-9A-Za-z.-]+)?)/.*#\1#p' |
               sort -u
           )
           if [[ "${#roots[@]}" -ne 1 ]]; then
@@ -39,7 +39,7 @@ jobs:
           fi
           root="${roots[0]}"
           tag="${root#releases/}"
-          if ! [[ "$tag" =~ ^v2\.0\.0-[0-9A-Za-z.-]+$ ]]; then
+          if ! [[ "$tag" =~ ^v2\.0\.0(-[0-9A-Za-z.-]+)?$ ]]; then
             echo "Unsafe release tag: $tag" >&2
             exit 1
           fi
@@ -98,15 +98,40 @@ jobs:
         run: |
           set -euo pipefail
           mapfile -t assets < <(find "$RELEASE_ROOT" -maxdepth 1 -type f -print | sort)
-          if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
-            gh release upload "$RELEASE_TAG" "${assets[@]}" --clobber
-            gh release edit "$RELEASE_TAG" \
-              --title "$RELEASE_TAG" \
-              --notes-file "$RELEASE_ROOT/RELEASE_NOTES.md" \
-              --prerelease
+          if [[ "$RELEASE_TAG" == *-* ]]; then
+            expected_prerelease=true
           else
-            gh release create "$RELEASE_TAG" "${assets[@]}" \
-              --title "$RELEASE_TAG" \
-              --notes-file "$RELEASE_ROOT/RELEASE_NOTES.md" \
-              --prerelease
+            expected_prerelease=false
+          fi
+          if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
+            actual_prerelease=$(gh release view "$RELEASE_TAG" --json isPrerelease --jq .isPrerelease)
+            if [[ "$actual_prerelease" != "$expected_prerelease" ]]; then
+              echo "Existing release kind does not match $RELEASE_TAG." >&2
+              exit 1
+            fi
+            gh release upload "$RELEASE_TAG" "${assets[@]}" --clobber
+            if [[ "$expected_prerelease" == true ]]; then
+              gh release edit "$RELEASE_TAG" \
+                --title "$RELEASE_TAG" \
+                --notes-file "$RELEASE_ROOT/RELEASE_NOTES.md" \
+                --prerelease
+            else
+              gh release edit "$RELEASE_TAG" \
+                --title "$RELEASE_TAG" \
+                --notes-file "$RELEASE_ROOT/RELEASE_NOTES.md" \
+                --latest
+            fi
+          else
+            if [[ "$expected_prerelease" == true ]]; then
+              gh release create "$RELEASE_TAG" "${assets[@]}" \
+                --title "$RELEASE_TAG" \
+                --notes-file "$RELEASE_ROOT/RELEASE_NOTES.md" \
+                --prerelease \
+                --latest=false
+            else
+              gh release create "$RELEASE_TAG" "${assets[@]}" \
+                --title "$RELEASE_TAG" \
+                --notes-file "$RELEASE_ROOT/RELEASE_NOTES.md" \
+                --latest
+            fi
           fi
