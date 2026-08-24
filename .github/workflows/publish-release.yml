@@ -1,0 +1,112 @@
+name: publish-release
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'releases/**'
+
+permissions:
+  contents: write
+
+concurrency:
+  group: publish-release
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
+      - name: Resolve and verify handoff
+        id: handoff
+        shell: bash
+        run: |
+          set -euo pipefail
+          mapfile -t changed_paths < <(
+            git diff-tree --no-commit-id --name-only -r "$GITHUB_SHA"
+          )
+          mapfile -t roots < <(
+            printf '%s\n' "${changed_paths[@]}" |
+              sed -nE 's#^(releases/v2\.0\.0-[0-9A-Za-z.-]+)/.*#\1#p' |
+              sort -u
+          )
+          if [[ "${#roots[@]}" -ne 1 ]]; then
+            echo "Expected exactly one release handoff, found ${#roots[@]}." >&2
+            exit 1
+          fi
+          root="${roots[0]}"
+          tag="${root#releases/}"
+          if ! [[ "$tag" =~ ^v2\.0\.0-[0-9A-Za-z.-]+$ ]]; then
+            echo "Unsafe release tag: $tag" >&2
+            exit 1
+          fi
+          for path in "${changed_paths[@]}"; do
+            if [[ "$path" != "$root/"* ]]; then
+              echo "Release handoff commit also changed $path." >&2
+              exit 1
+            fi
+          done
+          jar_name="soulforgerealms-${tag#v}.jar"
+          expected=(
+            "$jar_name"
+            CHANGELOG.md
+            LICENSE.txt
+            RELEASE_NOTES.md
+            SHA256SUMS.txt
+            SUPPORTED_PLATFORMS.md
+          )
+          mapfile -t entries < <(find "$root" -mindepth 1 -maxdepth 1 -print | sort)
+          mapfile -t files < <(find "$root" -mindepth 1 -maxdepth 1 -type f -print | sort)
+          if [[ "${#entries[@]}" -ne 6 || "${#files[@]}" -ne 6 ]]; then
+            echo "$root must contain exactly six regular files and no directories." >&2
+            exit 1
+          fi
+          for required in "${expected[@]}"; do
+            if [[ ! -f "$root/$required" ]]; then
+              echo "Missing or unexpected release asset: $required" >&2
+              exit 1
+            fi
+          done
+          mapfile -t checksum_lines < <(sed 's/\r$//' "$root/SHA256SUMS.txt")
+          if [[ "${#checksum_lines[@]}" -ne 1 ]]; then
+            echo 'SHA256SUMS.txt must contain exactly one checksum.' >&2
+            exit 1
+          fi
+          read -r checksum checksum_file extra <<< "${checksum_lines[0]}"
+          if ! [[ "$checksum" =~ ^[0-9a-f]{64}$ ]] ||
+             [[ "$checksum_file" != "$jar_name" ]] ||
+             [[ -n "${extra:-}" ]]; then
+            echo 'SHA256SUMS.txt does not describe the expected JAR.' >&2
+            exit 1
+          fi
+          (cd "$root" && sed 's/\r$//' SHA256SUMS.txt | sha256sum --check --strict -)
+          grep -Fq '**A fresh world is mandatory.**' "$root/RELEASE_NOTES.md"
+          grep -Fq '**A fresh world is mandatory.**' "$root/SUPPORTED_PLATFORMS.md"
+          grep -Fq "## ${tag#v}" "$root/CHANGELOG.md"
+          grep -Fq 'All Rights Reserved' "$root/LICENSE.txt"
+          echo "root=$root" >> "$GITHUB_OUTPUT"
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+      - name: Create or update GitHub Release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_ROOT: ${{ steps.handoff.outputs.root }}
+          RELEASE_TAG: ${{ steps.handoff.outputs.tag }}
+        run: |
+          set -euo pipefail
+          mapfile -t assets < <(find "$RELEASE_ROOT" -maxdepth 1 -type f -print | sort)
+          if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
+            gh release upload "$RELEASE_TAG" "${assets[@]}" --clobber
+            gh release edit "$RELEASE_TAG" \
+              --title "$RELEASE_TAG" \
+              --notes-file "$RELEASE_ROOT/RELEASE_NOTES.md" \
+              --prerelease
+          else
+            gh release create "$RELEASE_TAG" "${assets[@]}" \
+              --title "$RELEASE_TAG" \
+              --notes-file "$RELEASE_ROOT/RELEASE_NOTES.md" \
+              --prerelease
+          fi
